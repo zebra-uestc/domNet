@@ -23,6 +23,40 @@ func TestSrunXEncodeVector(t *testing.T) {
 	}
 }
 
+func TestSrunBase64TwoByteTail(t *testing.T) {
+	// The second sextet includes the high four bits of byte 2.  This vector
+	// catches the truncation bug that made the final SRun info character differ
+	// from the browser-generated HAR.
+	if got, want := srunBase64(string([]byte{0x8d, 0x7c})), "kcv="; got != want {
+		t.Fatalf("two-byte tail mismatch: got %q, want %q", got, want)
+	}
+}
+
+func TestSrunHARInfoVector(t *testing.T) {
+	info := `{"username":"test-user@cmcc","password":"test-pass","ip":"192.0.2.82","acid":"3","enc_ver":"srun_bx1"}`
+	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	want := "yKbvcDvICkZ4MNYuflZc/C23L+GXGBfFuq61Tw5YoIoHzy40cRX2WrnB8vWSsa1Ts7u1vOsFvMVKxqch/NYQH1cT8Ze6L8jzhvc++gDGAWEuI1yOA/jKgiCAIhIZz+Sz+ofEjSru8eyN/dxq"
+	if got := srunBase64(xencode(info, token)); got != want {
+		t.Fatalf("HAR info payload mismatch: got %s, want %s", got, want)
+	}
+}
+
+func TestMobileLoginCredentialsFallback(t *testing.T) {
+	user, password := mobileLoginCredentials(Config{CampusUsername: "test-user", CampusPassword: "p"})
+	if user != "test-user@cmcc" || password != "p" {
+		t.Fatalf("unexpected fallback credentials: user=%q password=%q", user, password)
+	}
+	user, password = mobileLoginCredentials(Config{
+		CampusUsername:      "campus",
+		CampusPassword:      "campus-pass",
+		MobileLoginUsername: "login@custom",
+		MobileLoginPassword: "login-pass",
+	})
+	if user != "login@custom" || password != "login-pass" {
+		t.Fatalf("explicit SRun credentials were not preferred: user=%q password=%q", user, password)
+	}
+}
+
 func TestParseCarriersPage(t *testing.T) {
 	unbound := `<tr data-key="12"><td data-col-seq="1">移动</td><td data-col-seq="3">--</td><td><button>绑定</button></td></tr>`
 	state, msg := parseCarriersPage([]byte(unbound))

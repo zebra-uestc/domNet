@@ -133,8 +133,16 @@ type Config struct {
 	MobileACID           string `json:"mobile_ac_id"`
 	MobileUsername       string `json:"mobile_username"`
 	MobilePassword       string `json:"mobile_password"`
-	TLSInsecure          bool   `json:"tls_insecure"`
-	LogLevel             string `json:"log_level"`
+	// MobileLoginUsername/Password are the credentials accepted by the SRun
+	// portal itself.  They are deliberately separate from MobileUsername and
+	// MobilePassword, which are the carrier credentials used by the 8800
+	// self-service binding form.  When omitted, the SRun credentials fall back
+	// to campus_username/campus_password and the @cmcc domain below.
+	MobileLoginUsername string `json:"mobile_login_username"`
+	MobileLoginPassword string `json:"mobile_login_password"`
+	MobileLoginDomain   string `json:"mobile_login_domain"`
+	TLSInsecure         bool   `json:"tls_insecure"`
+	LogLevel            string `json:"log_level"`
 }
 
 // Keep the field order used by the portal's JavaScript client. Although JSON
@@ -236,6 +244,9 @@ func applyEnvironment(c *Config) error {
 	setString("DOMNET_MOBILE_AC_ID", &c.MobileACID)
 	setString("DOMNET_MOBILE_USERNAME", &c.MobileUsername)
 	setString("DOMNET_MOBILE_PASSWORD", &c.MobilePassword)
+	setString("DOMNET_MOBILE_LOGIN_USERNAME", &c.MobileLoginUsername)
+	setString("DOMNET_MOBILE_LOGIN_PASSWORD", &c.MobileLoginPassword)
+	setString("DOMNET_MOBILE_LOGIN_DOMAIN", &c.MobileLoginDomain)
 	if err := setBool("DOMNET_TLS_INSECURE", &c.TLSInsecure); err != nil {
 		return err
 	}
@@ -569,14 +580,20 @@ func srunBase64(s string) string {
 	rem := len(b) % 3
 	if rem != 0 {
 		i := len(b) - rem
-		n := uint32(b[i]) << 16
-		out.WriteByte(srunAlphabet[n>>18])
-		out.WriteByte(srunAlphabet[(n>>12)&63])
 		if rem == 2 {
-			n |= uint32(b[i+1]) << 8
+			// Include the second byte before emitting the second sextet.  The
+			// low two bits of the first byte and the high four bits of the
+			// second byte share this sextet; emitting it too early produces a
+			// subtly different payload (and SRun replies with auth_info_error).
+			n := uint32(b[i])<<16 | uint32(b[i+1])<<8
+			out.WriteByte(srunAlphabet[n>>18])
+			out.WriteByte(srunAlphabet[(n>>12)&63])
 			out.WriteByte(srunAlphabet[(n>>6)&63])
 			out.WriteByte('=')
 		} else {
+			n := uint32(b[i]) << 16
+			out.WriteByte(srunAlphabet[n>>18])
+			out.WriteByte(srunAlphabet[(n>>12)&63])
 			out.WriteString("==")
 		}
 	}
@@ -1326,11 +1343,42 @@ func ensureBinding(c Config) (BindingState, string, error) {
 	return state, msg, nil
 }
 
+// mobileLoginCredentials returns the account used by the SRun portal.  The
+// carrier account (MobileUsername/MobilePassword) is only for the 8800
+// binding workflow; using it here makes an otherwise valid direct login look
+// like an empty/unknown third-party account (E2901).  Keep a fallback for
+// existing configurations: the unified campus account is also the SRun
+// account, with the portal's mobile domain @cmcc unless overridden.
+func mobileLoginCredentials(c Config) (string, string) {
+	user := strings.TrimSpace(c.MobileLoginUsername)
+	password := c.MobileLoginPassword
+	if user == "" {
+		user = strings.TrimSpace(c.CampusUsername)
+	}
+	if password == "" {
+		password = c.CampusPassword
+	}
+	if user != "" && !strings.Contains(user, "@") {
+		domain := strings.TrimSpace(c.MobileLoginDomain)
+		if domain == "" {
+			domain = "@cmcc"
+		} else if !strings.HasPrefix(domain, "@") {
+			domain = "@" + domain
+		}
+		user += domain
+	}
+	return user, password
+}
+
 func login(c Config) (bool, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.RequestTimeout*3*float64(time.Second)))
 	defer cancel()
 	client := newClient(c, true)
-	status, _, page, err := getBody(ctx, client, http.MethodGet, strings.TrimRight(c.MobileAuthURL, "/")+"/", nil)
+	portalBase := strings.TrimRight(c.MobileAuthURL, "/")
+	// Request the same page as the browser.  The root endpoint is only a meta
+	// refresh and therefore contains no client IP on this deployment.
+	pageQuery := url.Values{"ac_id": {c.MobileACID}, "theme": {"pro"}}
+	status, _, page, err := getBody(ctx, client, http.MethodGet, portalBase+"/srun_portal_pc?"+pageQuery.Encode(), nil)
 	if err != nil {
 		return false, "login page: " + err.Error()
 	}
@@ -1338,9 +1386,16 @@ func login(c Config) (bool, string) {
 		return false, fmt.Sprintf("login page: HTTP %d", status)
 	}
 	ip := findIP(string(page))
-	user := c.MobileUsername
-	challengeURL := strings.TrimRight(c.MobileAuthURL, "/") + "/cgi-bin/get_challenge"
-	q := url.Values{"callback": {"jsonp_domnet"}, "username": {user}, "ip": {ip}}
+	user, password := mobileLoginCredentials(c)
+	if user == "" || password == "" {
+		return false, "SRun login username/password are not configured"
+	}
+	challengeURL := portalBase + "/cgi-bin/get_challenge"
+	challengeCallback := "jQuery_domnet"
+	q := url.Values{"callback": {challengeCallback}, "username": {user}, "_": {strconv.FormatInt(time.Now().UnixMilli(), 10)}}
+	if ip != "" {
+		q.Set("ip", ip)
+	}
 	status, _, challenge, err := getBody(ctx, client, http.MethodGet, challengeURL+"?"+q.Encode(), nil)
 	if err != nil {
 		return false, "challenge: " + err.Error()
@@ -1361,20 +1416,40 @@ func login(c Config) (bool, string) {
 	if ip == "" {
 		return false, "portal did not return client IP"
 	}
-	infoObj := srunInfo{Username: user, Password: c.MobilePassword, IP: ip, ACID: c.MobileACID, EncVer: "srun_bx1"}
+	infoObj := srunInfo{Username: user, Password: password, IP: ip, ACID: c.MobileACID, EncVer: "srun_bx1"}
 	infoBytes, _ := json.Marshal(infoObj)
 	encryptedInfo := "{SRBX1}" + srunBase64(xencode(string(infoBytes), token))
 	h := hmac.New(md5.New, []byte(token))
-	h.Write([]byte(c.MobilePassword))
+	h.Write([]byte(password))
 	md := hex.EncodeToString(h.Sum(nil))
 	checksum := token + user + token + md + token + c.MobileACID + token + ip + token + "200" + token + "1" + token + encryptedInfo
 	sh := sha1.Sum([]byte(checksum))
 	checksumHex := hex.EncodeToString(sh[:])
-	// Keep the informational fields and callback names used by the known-good
-	// cernauth client. Some SRun deployments ignore these fields, while others
-	// reject the request when they differ from the browser's values.
-	params := url.Values{"callback": {"jQuery_domnet"}, "action": {"login"}, "username": {user}, "password": {"{MD5}" + md}, "ac_id": {c.MobileACID}, "ip": {ip}, "chksum": {checksumHex}, "info": {encryptedInfo}, "n": {"200"}, "type": {"1"}, "os": {"Windows 10"}, "name": {"Windows"}, "double_stack": {"0"}}
-	status, _, response, err := getBody(ctx, client, http.MethodGet, strings.TrimRight(c.MobileAuthURL, "/")+"/cgi-bin/srun_portal?"+params.Encode(), nil)
+	// Keep the informational fields and callback names used by the browser
+	// client captured in the UESTC HAR. Some SRun deployments ignore these
+	// fields, while others reject the request when they differ from the page.
+	params := url.Values{
+		"callback":     {challengeCallback},
+		"action":       {"login"},
+		"username":     {user},
+		"password":     {"{MD5}" + md},
+		"os":           {"Linux"},
+		"name":         {"Linux"},
+		"nas_ip":       {""},
+		"double_stack": {"0"},
+		"chksum":       {checksumHex},
+		"info":         {encryptedInfo},
+		"ac_id":        {c.MobileACID},
+		"ip":           {ip},
+		"n":            {"200"},
+		"type":         {"1"},
+		"captchaVal":   {""},
+		"ap_id":        {""},
+		"ap_ip":        {""},
+		"mac":          {""},
+		"_":            {strconv.FormatInt(time.Now().UnixMilli(), 10)},
+	}
+	status, _, response, err := getBody(ctx, client, http.MethodGet, portalBase+"/cgi-bin/srun_portal?"+params.Encode(), nil)
 	if err != nil {
 		return false, "login: " + err.Error()
 	}

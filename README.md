@@ -54,10 +54,14 @@ model files alongside it:
 CGO_ENABLED=0 go build -tags ddddocr -trimpath -ldflags='-s -w' -o domnet-ocr .
 ```
 
-The supplied mobile account already includes `@cmccgx`; do not append another
-domain. `mobile_ac_id=3` is the UESTC mobile/residential portal. The campus
-account is used for the 8800 self-service binding page, while the SRun login
-itself uses the mobile account.
+The supplied carrier account already includes `@cmccgx`; do not append another
+domain. `mobile_ac_id=3` is the UESTC mobile/residential portal. The unified
+campus account is used both for the 8800 self-service login and (with the
+`@cmcc` SRun domain) for direct portal authentication. The carrier account is
+used only by the 8800 binding form. Set `mobile_login_username/password` (or
+`DOMNET_MOBILE_LOGIN_USERNAME/PASSWORD`) when a deployment uses a separate
+SRun account; `mobile_login_domain` controls the suffix added to a bare login
+name and defaults to `@cmcc`.
 
 Run one foreground cycle first (when the wired link is offline this cycle will
 attempt authentication and, when configured, binding recovery):

@@ -23,6 +23,9 @@
   "mobile_ac_id": "3",
   "mobile_username": "CHANGE_ME@cmccgx",
   "mobile_password": "CHANGE_ME",
+  "mobile_login_username": "",
+  "mobile_login_password": "",
+  "mobile_login_domain": "@cmcc",
   "tls_insecure": true,
   "log_level": "info"
 }
