@@ -83,10 +83,11 @@ already-bound *different* account is never removed unless
 avoid logging in (and solving a CAPTCHA) on every process restart.
 
 When OCR cannot produce four digits, domNet treats it like “看不清，换一张”:
-it requests a fresh CAPTCHA and retries up to three times. A hash mismatch or a
-server-side CAPTCHA rejection follows the same bounded refresh loop; persistent
-failures are reported and the next keepalive cycle can try again after the
-normal login cooldown.
+it requests a fresh CAPTCHA and retries up to `captcha_ocr_retries` times (5 by
+default, configurable from 1 to 20 with `DOMNET_CAPTCHA_OCR_RETRIES`). A hash
+mismatch or a server-side CAPTCHA rejection follows the same bounded refresh
+loop; persistent failures are reported and the next keepalive cycle can try
+again after the normal login cooldown.
 
 The UESTC mobile endpoint may return the generic pair
 `error=login_error`, `error_msg=Authentication fail`. domNet does not treat

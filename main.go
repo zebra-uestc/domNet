@@ -51,6 +51,11 @@ import (
 
 const srunAlphabet = "LVoJPiCN2R8G90yg+hmFHuacZ1OWMnrsSTXkYpUq/3dlbfKwv6xztjI7DeBE45QA"
 
+const (
+	defaultCaptchaOCRRetries = 5
+	maxCaptchaOCRRetries     = 20
+)
+
 // logLevel controls the amount of operational detail emitted by domnet. The
 // default is info; debug is intentionally opt-in because request traces may
 // include portal response data (which is redacted and truncated below).
@@ -123,6 +128,7 @@ type Config struct {
 	CaptchaOCRModel      string `json:"captcha_ocr_model"`
 	CaptchaOCRDict       string `json:"captcha_ocr_dict"`
 	CaptchaOCRThreads    int    `json:"captcha_ocr_threads"`
+	CaptchaOCRRetries    int    `json:"captcha_ocr_retries"`
 	MobileAuthURL        string `json:"mobile_auth_url"`
 	MobileACID           string `json:"mobile_ac_id"`
 	MobileUsername       string `json:"mobile_username"`
@@ -146,7 +152,7 @@ func defaultConfig() Config {
 	// The WAN address is normally assigned by DHCP.  Leaving SourceIP empty
 	// lets the kernel choose the current address on Interface while the socket
 	// is still pinned to that interface by SO_BINDTODEVICE.
-	return Config{Interface: "eno1", SourceIP: "", ProbeURL: "http://10.253.0.235/cgi-bin/rad_user_info", ProbeInterval: 30, RequestTimeout: 8, LoginCooldown: 5, CampusAuthURL: "https://10.253.0.237:8800", CampusACID: "1", BindingCheckURL: "", BindingOnAuthFailure: false, MobileAuthURL: "http://10.253.0.235", MobileACID: "3", TLSInsecure: true, LogLevel: "info"}
+	return Config{Interface: "eno1", SourceIP: "", ProbeURL: "http://10.253.0.235/cgi-bin/rad_user_info", ProbeInterval: 30, RequestTimeout: 8, LoginCooldown: 5, CampusAuthURL: "https://10.253.0.237:8800", CampusACID: "1", BindingCheckURL: "", BindingOnAuthFailure: false, CaptchaOCRRetries: defaultCaptchaOCRRetries, MobileAuthURL: "http://10.253.0.235", MobileACID: "3", TLSInsecure: true, LogLevel: "info"}
 }
 
 func applyEnvironment(c *Config) error {
@@ -223,6 +229,9 @@ func applyEnvironment(c *Config) error {
 	if err := setInt("DOMNET_CAPTCHA_OCR_THREADS", &c.CaptchaOCRThreads); err != nil {
 		return err
 	}
+	if err := setInt("DOMNET_CAPTCHA_OCR_RETRIES", &c.CaptchaOCRRetries); err != nil {
+		return err
+	}
 	setString("DOMNET_MOBILE_AUTH_URL", &c.MobileAuthURL)
 	setString("DOMNET_MOBILE_AC_ID", &c.MobileACID)
 	setString("DOMNET_MOBILE_USERNAME", &c.MobileUsername)
@@ -267,6 +276,12 @@ func loadConfig(path string) (Config, error) {
 	}
 	if c.LoginCooldown < 0 || math.IsNaN(c.LoginCooldown) {
 		c.LoginCooldown = 5
+	}
+	if c.CaptchaOCRRetries <= 0 {
+		c.CaptchaOCRRetries = defaultCaptchaOCRRetries
+	}
+	if c.CaptchaOCRRetries > maxCaptchaOCRRetries {
+		return c, fmt.Errorf("captcha_ocr_retries=%d exceeds maximum %d", c.CaptchaOCRRetries, maxCaptchaOCRRetries)
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
@@ -930,8 +945,15 @@ func (s *campusSession) authenticate(ctx context.Context) error {
 	// A CAPTCHA that cannot be read is equivalent to a person pressing the
 	// image to request a new one. Keep this bounded so a broken OCR runtime or
 	// an unavailable portal cannot spin forever (and consume the whole binding
-	// recovery context).
-	const maxCaptchaAttempts = 3
+	// recovery context). The retry count is configurable for deployments whose
+	// OCR accuracy benefits from a larger sample of refreshed images.
+	maxCaptchaAttempts := s.c.CaptchaOCRRetries
+	if maxCaptchaAttempts <= 0 {
+		maxCaptchaAttempts = defaultCaptchaOCRRetries
+	}
+	if maxCaptchaAttempts > maxCaptchaOCRRetries {
+		maxCaptchaAttempts = maxCaptchaOCRRetries
+	}
 	var lastErr error
 	for attempt := 1; attempt <= maxCaptchaAttempts; attempt++ {
 		status, _, page, err := s.request(ctx, http.MethodGet, "/", nil, "")

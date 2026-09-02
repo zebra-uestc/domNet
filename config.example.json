@@ -18,6 +18,7 @@
   "captcha_ocr_model": "",
   "captcha_ocr_dict": "",
   "captcha_ocr_threads": 1,
+  "captcha_ocr_retries": 5,
   "mobile_auth_url": "http://10.253.0.235",
   "mobile_ac_id": "3",
   "mobile_username": "CHANGE_ME@cmccgx",

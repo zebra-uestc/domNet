@@ -80,8 +80,19 @@ func TestLoadConfigEnvironmentOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("environment-only config should load: %v", err)
 	}
-	if c.Interface != "eno1" || c.SourceIP != "" || c.ProbeInterval != 12.5 || c.BindingOnAuthFailure || c.LogLevel != "debug" {
+	if c.Interface != "eno1" || c.SourceIP != "" || c.ProbeInterval != 12.5 || c.BindingOnAuthFailure || c.LogLevel != "debug" || c.CaptchaOCRRetries != defaultCaptchaOCRRetries {
 		t.Fatalf("unexpected environment config: %+v", c)
+	}
+}
+
+func TestLoadConfigOCRRetryLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	data := []byte(`{"interface":"eno1","probe_url":"http://probe.invalid/","mobile_auth_url":"http://10.253.0.235","mobile_username":"u@cmccgx","mobile_password":"p","captcha_ocr_retries":21}`)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(path); err == nil {
+		t.Fatal("retry count above maximum should fail configuration")
 	}
 }
 
