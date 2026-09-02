@@ -1,0 +1,6 @@
+/domnet
+/config.json
+/.env
+/dist/
+/ocr/
+__pycache__/

@@ -1,0 +1,9 @@
+.git
+.gitignore
+config.json
+domnet
+dist/
+ocr/
+*.har
+manual_*_tmp.*
+__pycache__/
