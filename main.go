@@ -1340,7 +1340,7 @@ func login(c Config) (bool, string) {
 	ip := findIP(string(page))
 	user := c.MobileUsername
 	challengeURL := strings.TrimRight(c.MobileAuthURL, "/") + "/cgi-bin/get_challenge"
-	q := url.Values{"callback": {"domnet"}, "username": {user}, "ip": {ip}}
+	q := url.Values{"callback": {"jsonp_domnet"}, "username": {user}, "ip": {ip}}
 	status, _, challenge, err := getBody(ctx, client, http.MethodGet, challengeURL+"?"+q.Encode(), nil)
 	if err != nil {
 		return false, "challenge: " + err.Error()
@@ -1370,7 +1370,10 @@ func login(c Config) (bool, string) {
 	checksum := token + user + token + md + token + c.MobileACID + token + ip + token + "200" + token + "1" + token + encryptedInfo
 	sh := sha1.Sum([]byte(checksum))
 	checksumHex := hex.EncodeToString(sh[:])
-	params := url.Values{"callback": {"domnet"}, "action": {"login"}, "username": {user}, "password": {"{MD5}" + md}, "ac_id": {c.MobileACID}, "ip": {ip}, "chksum": {checksumHex}, "info": {encryptedInfo}, "n": {"200"}, "type": {"1"}, "os": {"Linux"}, "name": {"domnet"}, "double_stack": {"0"}}
+	// Keep the informational fields and callback names used by the known-good
+	// cernauth client. Some SRun deployments ignore these fields, while others
+	// reject the request when they differ from the browser's values.
+	params := url.Values{"callback": {"jQuery_domnet"}, "action": {"login"}, "username": {user}, "password": {"{MD5}" + md}, "ac_id": {c.MobileACID}, "ip": {ip}, "chksum": {checksumHex}, "info": {encryptedInfo}, "n": {"200"}, "type": {"1"}, "os": {"Windows 10"}, "name": {"Windows"}, "double_stack": {"0"}}
 	status, _, response, err := getBody(ctx, client, http.MethodGet, strings.TrimRight(c.MobileAuthURL, "/")+"/cgi-bin/srun_portal?"+params.Encode(), nil)
 	if err != nil {
 		return false, "login: " + err.Error()
