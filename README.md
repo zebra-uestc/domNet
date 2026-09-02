@@ -89,18 +89,32 @@ failures are reported and the next keepalive cycle can try again after the
 normal login cooldown.
 
 The UESTC mobile endpoint may return the generic pair
-`error=login_error`, `error_msg=Authentication fail`. With
-`binding_on_auth_failure: true`, domNet performs the cheap `/check` probe, but
-enters the authenticated 8800 page only when that probe explicitly reports an
-unbound carrier. A redirect, timeout, or otherwise unknown status is treated as
-an ordinary authentication failure and never invokes CAPTCHA OCR. Set
-`binding_on_auth_failure` to `false` to disable even this additional probe.
+`error=login_error`, `error_msg=Authentication fail`. domNet does not treat
+this ambiguous message as evidence that the carrier is unbound: only explicit
+SRun not-bound markers can start the CAPTCHA-bearing 8800 flow. The old `/check`
+probe is not useful anonymously (it answers
+`{"success":false,"msg":"非法请求"}`), so it is no longer called during
+ordinary authentication failures.
 
 The portal's explicit unbound response is also recognized: `E2555` (the
 frontend translates this to “未绑定运营商帐号”) and
 `E2901: (Third party -101)User name or password is empty.` (translated to
 “请绑定运营商账号之后再进行认证操作”). These codes are distinct from a
 plain bad-password or network error, so only them can start the binding flow.
+
+The default wired status probe is
+`http://10.253.0.235/cgi-bin/rad_user_info`. domnet sends the same lightweight
+AJAX-style callback request used by the browser (with an optional DHCP source
+IP). `not_online_error` means the SRun session is offline; a valid JSON/JSONP
+record or authenticated CSV record means it is online. You can still set
+`probe_url`/`DOMNET_PROBE_URL` to a generic HTTP 204 connectivity endpoint;
+those responses retain the original status-only probe behavior.
+
+Set `log_level` or `DOMNET_LOG_LEVEL` to `error`, `warn`, `info` (default), or
+`debug`. Debug mode logs request paths, status codes, content types and a short
+redacted response preview; query values, cookies, passwords and encrypted SRun
+parameters are never logged. The `-log-level` command-line option overrides
+the configuration and environment.
 
 The CAPTCHA command is intentionally external for the untagged/local binary so
 that it remains a small static Go executable. The command is executed without a shell; use

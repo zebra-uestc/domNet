@@ -1,7 +1,7 @@
 {
   "interface": "eno1",
   "source_ip": "",
-  "probe_url": "http://connectivitycheck.gstatic.com/generate_204",
+  "probe_url": "http://10.253.0.235/cgi-bin/rad_user_info",
   "probe_interval": 30,
   "request_timeout": 8,
   "login_cooldown": 5,
@@ -9,10 +9,10 @@
   "campus_ac_id": "1",
   "campus_username": "CHANGE_ME",
   "campus_password": "CHANGE_ME",
-  "binding_check_url": "https://10.253.0.237:8800/check",
+  "binding_check_url": "",
   "binding_cookie_file": "",
   "binding_auto_rebind": false,
-  "binding_on_auth_failure": true,
+  "binding_on_auth_failure": false,
   "captcha_ocr_command": "",
   "captcha_ocr_runtime": "",
   "captcha_ocr_model": "",
@@ -22,5 +22,6 @@
   "mobile_ac_id": "3",
   "mobile_username": "CHANGE_ME@cmccgx",
   "mobile_password": "CHANGE_ME",
-  "tls_insecure": true
+  "tls_insecure": true,
+  "log_level": "info"
 }

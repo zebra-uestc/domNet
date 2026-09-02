@@ -6,8 +6,10 @@ import (
 	"image"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -72,13 +74,80 @@ func TestLoadConfigEnvironmentOnly(t *testing.T) {
 	t.Setenv("DOMNET_MOBILE_PASSWORD", "p")
 	t.Setenv("DOMNET_PROBE_INTERVAL", "12.5")
 	t.Setenv("DOMNET_BINDING_ON_AUTH_FAILURE", "false")
+	t.Setenv("DOMNET_LOG_LEVEL", "debug")
 	path := filepath.Join(t.TempDir(), "not-created.json")
 	c, err := loadConfig(path)
 	if err != nil {
 		t.Fatalf("environment-only config should load: %v", err)
 	}
-	if c.Interface != "eno1" || c.SourceIP != "" || c.ProbeInterval != 12.5 || c.BindingOnAuthFailure {
+	if c.Interface != "eno1" || c.SourceIP != "" || c.ProbeInterval != 12.5 || c.BindingOnAuthFailure || c.LogLevel != "debug" {
 		t.Fatalf("unexpected environment config: %+v", c)
+	}
+}
+
+func TestParseLogLevel(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  logLevel
+	}{
+		{"error", logError}, {"WARN", logWarn}, {"info", logInfo}, {"debug", logDebug}, {"", logInfo},
+	} {
+		got, err := parseLogLevel(tc.input)
+		if err != nil || got != tc.want {
+			t.Fatalf("parseLogLevel(%q)=%v,%v; want %v", tc.input, got, err, tc.want)
+		}
+	}
+	if _, err := parseLogLevel("verbose"); err == nil {
+		t.Fatal("invalid log level should fail")
+	}
+}
+
+func TestDebugBodyRedactsSecrets(t *testing.T) {
+	got := debugBody([]byte(`{"username":"alice","password":"secret value","token":"abc","ok":true}`))
+	for _, forbidden := range []string{"alice", "secret", "value", "abc"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("debug body leaked %q: %s", forbidden, got)
+		}
+	}
+	if !strings.Contains(got, "<redacted>") {
+		t.Fatalf("debug body did not redact fields: %s", got)
+	}
+}
+
+func TestParseRadUserInfo(t *testing.T) {
+	if online, detail := parseRadUserInfo([]byte("not_online_error")); online || detail != "not_online_error" {
+		t.Fatalf("offline marker: online=%t detail=%q", online, detail)
+	}
+	jsonp := `jQuery123({"error":"ok","user_name":"u","online_ip":"192.0.2.82","online_device_total":"1"})`
+	if online, detail := parseRadUserInfo([]byte(jsonp)); !online || detail != "rad_user_info online" {
+		t.Fatalf("JSONP online: online=%t detail=%q", online, detail)
+	}
+	csv := `test-user,1788383454,1788383088,0,0,0,53826756433,172733,192.0.2.82,0,,0,0,0,0,0,0,0,0,0,0,1.01.20250909`
+	if online, _ := parseRadUserInfo([]byte(csv)); !online {
+		t.Fatal("CSV online record should be recognized")
+	}
+	if online, _ := parseRadUserInfo([]byte(`{"error":"login_error"}`)); online {
+		t.Fatal("unknown JSON status must not be online")
+	}
+}
+
+func TestRadUserInfoURL(t *testing.T) {
+	c := Config{SourceIP: "192.0.2.82"}
+	got := radUserInfoURL("http://10.253.0.235/cgi-bin/rad_user_info?foo=bar", c)
+	u, err := url.Parse(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	if q.Get("callback") != "domnet" || q.Get("ip") != c.SourceIP || q.Get("_") == "" || q.Get("foo") != "bar" {
+		t.Fatalf("unexpected status query: %v", q)
+	}
+	withoutIP, err := url.Parse(radUserInfoURL("http://10.253.0.235/cgi-bin/rad_user_info", Config{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withoutIP.Query().Get("ip") != "" {
+		t.Fatalf("dynamic source should not guess an SRun IP: %v", withoutIP.Query())
 	}
 }
 

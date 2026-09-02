@@ -51,6 +51,55 @@ import (
 
 const srunAlphabet = "LVoJPiCN2R8G90yg+hmFHuacZ1OWMnrsSTXkYpUq/3dlbfKwv6xztjI7DeBE45QA"
 
+// logLevel controls the amount of operational detail emitted by domnet. The
+// default is info; debug is intentionally opt-in because request traces may
+// include portal response data (which is redacted and truncated below).
+type logLevel int
+
+const (
+	logError logLevel = iota
+	logWarn
+	logInfo
+	logDebug
+)
+
+var activeLogLevel = logInfo
+
+func parseLogLevel(value string) (logLevel, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "info":
+		return logInfo, nil
+	case "error", "err":
+		return logError, nil
+	case "warn", "warning":
+		return logWarn, nil
+	case "debug":
+		return logDebug, nil
+	default:
+		return logInfo, fmt.Errorf("invalid log level %q (use error, warn, info or debug)", value)
+	}
+}
+
+func setLogLevel(value string) error {
+	level, err := parseLogLevel(value)
+	if err != nil {
+		return err
+	}
+	activeLogLevel = level
+	return nil
+}
+
+func logAt(level logLevel, format string, args ...interface{}) {
+	if level <= activeLogLevel {
+		log.Printf(format, args...)
+	}
+}
+
+func logErrorf(format string, args ...interface{}) { logAt(logError, format, args...) }
+func logWarnf(format string, args ...interface{})  { logAt(logWarn, format, args...) }
+func logInfof(format string, args ...interface{})  { logAt(logInfo, format, args...) }
+func logDebugf(format string, args ...interface{}) { logAt(logDebug, format, args...) }
+
 type Config struct {
 	Interface         string  `json:"interface"`
 	SourceIP          string  `json:"source_ip"`
@@ -65,10 +114,9 @@ type Config struct {
 	BindingCheckURL   string  `json:"binding_check_url"`
 	BindingCookieFile string  `json:"binding_cookie_file"`
 	BindingAutoRebind bool    `json:"binding_auto_rebind"`
-	// For a generic SRun "Authentication fail", optionally probe the 8800
-	// self-service status. Recovery is allowed only when that probe explicitly
-	// reports an unbound carrier (or SRun itself returned a not-bound marker).
-	// Set this false to skip the additional probe entirely.
+	// Deprecated compatibility switch. Generic SRun failures are never enough
+	// to enter the CAPTCHA-bearing self-service flow; explicit not-bound errors
+	// are required regardless of this value.
 	BindingOnAuthFailure bool   `json:"binding_on_auth_failure"`
 	CaptchaOCRCommand    string `json:"captcha_ocr_command"`
 	CaptchaOCRRuntime    string `json:"captcha_ocr_runtime"`
@@ -80,6 +128,7 @@ type Config struct {
 	MobileUsername       string `json:"mobile_username"`
 	MobilePassword       string `json:"mobile_password"`
 	TLSInsecure          bool   `json:"tls_insecure"`
+	LogLevel             string `json:"log_level"`
 }
 
 // Keep the field order used by the portal's JavaScript client. Although JSON
@@ -97,7 +146,7 @@ func defaultConfig() Config {
 	// The WAN address is normally assigned by DHCP.  Leaving SourceIP empty
 	// lets the kernel choose the current address on Interface while the socket
 	// is still pinned to that interface by SO_BINDTODEVICE.
-	return Config{Interface: "eno1", SourceIP: "", ProbeURL: "http://connectivitycheck.gstatic.com/generate_204", ProbeInterval: 30, RequestTimeout: 8, LoginCooldown: 5, CampusAuthURL: "https://10.253.0.237:8800", CampusACID: "1", BindingCheckURL: "https://10.253.0.237:8800/check", BindingOnAuthFailure: true, MobileAuthURL: "http://10.253.0.235", MobileACID: "3", TLSInsecure: true}
+	return Config{Interface: "eno1", SourceIP: "", ProbeURL: "http://10.253.0.235/cgi-bin/rad_user_info", ProbeInterval: 30, RequestTimeout: 8, LoginCooldown: 5, CampusAuthURL: "https://10.253.0.237:8800", CampusACID: "1", BindingCheckURL: "", BindingOnAuthFailure: false, MobileAuthURL: "http://10.253.0.235", MobileACID: "3", TLSInsecure: true, LogLevel: "info"}
 }
 
 func applyEnvironment(c *Config) error {
@@ -181,6 +230,7 @@ func applyEnvironment(c *Config) error {
 	if err := setBool("DOMNET_TLS_INSECURE", &c.TLSInsecure); err != nil {
 		return err
 	}
+	setString("DOMNET_LOG_LEVEL", &c.LogLevel)
 	return nil
 }
 
@@ -218,6 +268,12 @@ func loadConfig(path string) (Config, error) {
 	if c.LoginCooldown < 0 || math.IsNaN(c.LoginCooldown) {
 		c.LoginCooldown = 5
 	}
+	if c.LogLevel == "" {
+		c.LogLevel = "info"
+	}
+	if _, err := parseLogLevel(c.LogLevel); err != nil {
+		return c, err
+	}
 	return c, nil
 }
 
@@ -253,6 +309,49 @@ func getBody(ctx context.Context, client *http.Client, method, rawURL string, va
 	return getBodyHeaders(ctx, client, method, rawURL, values, nil)
 }
 
+func debugURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	// Query values commonly contain usernames, encrypted passwords and SRun
+	// checksums. Keep only the origin/path in logs and never emit those values.
+	return u.Scheme + "://" + u.Host + path
+}
+
+func debugBody(body []byte) string {
+	text := strings.TrimSpace(string(body))
+	if text == "" {
+		return "<empty>"
+	}
+	// rad_user_info can return a legacy CSV record whose first column is the
+	// campus username without a field name. Redact that column explicitly.
+	if !strings.Contains(text, "{") && strings.Count(text, ",") >= 8 {
+		fields := strings.Split(text, ",")
+		fields[0] = "<redacted>"
+		text = strings.Join(fields, ",")
+	}
+	// Avoid putting credentials or session tokens into debug logs while still
+	// retaining enough of a response to diagnose portal/API changes.
+	for _, key := range []string{"password", "passwd", "username", "user_name", "phone", "remember", "cookie", "token", "chksum", "checksum", "info"} {
+		prefix := `(?i)([\"']?` + regexp.QuoteMeta(key) + `[\"']?\s*[:=]\s*)`
+		quoted := regexp.MustCompile(prefix + `[\"'][^\"']*[\"']`)
+		text = quoted.ReplaceAllString(text, `${1}"<redacted>"`)
+		unquoted := regexp.MustCompile(prefix + `[^\"'&,)}\s]+`)
+		text = unquoted.ReplaceAllString(text, `${1}<redacted>`)
+	}
+	text = strings.Join(strings.Fields(text), " ")
+	const maxPreview = 240
+	if len(text) > maxPreview {
+		return text[:maxPreview] + "…"
+	}
+	return text
+}
+
 // getBodyHeaders is the common form-post helper.  Keeping header handling in
 // one place is important for the Yii self-service site: it checks both the
 // CSRF header and the Referer on AJAX requests.
@@ -274,21 +373,130 @@ func getBodyHeaders(ctx context.Context, client *http.Client, method, rawURL str
 	if values != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
+	logDebugf("HTTP request %s %s%s", method, debugURL(rawURL), func() string {
+		if values == nil || len(values) == 0 {
+			return ""
+		}
+		keys := make([]string, 0, len(values))
+		for key := range values {
+			keys = append(keys, key)
+		}
+		return " form_keys=" + strings.Join(keys, ",")
+	}())
 	resp, err := client.Do(req)
 	if err != nil {
+		logDebugf("HTTP response %s %s error=%s", method, debugURL(rawURL), debugBody([]byte(err.Error())))
 		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	logDebugf("HTTP response %s %s status=%d content_type=%q body=%s", method, debugURL(rawURL), resp.StatusCode, resp.Header.Get("Content-Type"), debugBody(b))
 	return resp.StatusCode, resp.Header, b, err
+}
+
+func isRadUserInfoURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimRight(u.Path, "/"), "/cgi-bin/rad_user_info")
+}
+
+// radUserInfoURL mirrors the portal's AJAX request closely enough for both
+// HTTP and HTTPS deployments. The endpoint also works without these query
+// parameters, but callback/ip make its response deterministic on stricter
+// versions of the SRun frontend. We only send an explicitly configured
+// SourceIP: the interface's DHCP address is not necessarily the SRun client IP
+// shown by the portal, and sending that guessed address can hide an online
+// session. When SourceIP is empty the server infers the client from the
+// connection, as with the plain curl form.
+func radUserInfoURL(rawURL string, c Config) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	q := u.Query()
+	if q.Get("callback") == "" {
+		q.Set("callback", "domnet")
+	}
+	if ip := strings.TrimSpace(c.SourceIP); ip != "" {
+		q.Set("ip", ip)
+	}
+	q.Set("_", strconv.FormatInt(time.Now().UnixMilli(), 10))
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func parseRadUserInfo(body []byte) (bool, string) {
+	text := strings.TrimSpace(strings.TrimPrefix(string(body), "\ufeff"))
+	if text == "" {
+		return false, "empty response"
+	}
+	if strings.Contains(strings.ToLower(text), "not_online_error") {
+		return false, "not_online_error"
+	}
+	// Browser requests use JSONP: callback({...}). Unwrap the callback before
+	// decoding while accepting a plain JSON object from the command-line form.
+	jsonText := text
+	if open := strings.IndexByte(text, '('); open >= 0 {
+		if close := strings.LastIndexByte(text, ')'); close > open {
+			jsonText = strings.TrimSpace(text[open+1 : close])
+		}
+	}
+	var result struct {
+		Error          string `json:"error"`
+		UserName       string `json:"user_name"`
+		OnlineIP       string `json:"online_ip"`
+		OnlineDevice   string `json:"online_device_total"`
+		BillingName    string `json:"billing_name"`
+		OnlineDeviceIP string `json:"online_device_detail"`
+	}
+	if err := json.Unmarshal([]byte(jsonText), &result); err == nil {
+		if strings.EqualFold(result.Error, "not_online_error") {
+			return false, "not_online_error"
+		}
+		if strings.EqualFold(result.Error, "ok") || result.UserName != "" || net.ParseIP(result.OnlineIP) != nil || result.OnlineDevice != "" {
+			return true, "rad_user_info online"
+		}
+		return false, "rad_user_info JSON status not recognized"
+	}
+	// The unauthenticated endpoint often returns the literal marker above;
+	// authenticated requests made without JSONP return a comma-separated record.
+	fields := strings.Split(text, ",")
+	if len(fields) >= 9 && strings.TrimSpace(fields[0]) != "" {
+		if ip := net.ParseIP(strings.TrimSpace(fields[8])); ip != nil {
+			return true, "rad_user_info online"
+		}
+	}
+	return false, "rad_user_info response not recognized"
 }
 
 func probe(c Config) (bool, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.RequestTimeout*float64(time.Second)))
 	defer cancel()
-	status, _, body, err := getBody(ctx, newClient(c, false), http.MethodGet, c.ProbeURL, nil)
+	probeURL := c.ProbeURL
+	var headers http.Header
+	if isRadUserInfoURL(probeURL) {
+		probeURL = radUserInfoURL(probeURL, c)
+		headers = make(http.Header)
+		headers.Set("Accept", "text/javascript, application/javascript, application/json, */*; q=0.01")
+		headers.Set("X-Requested-With", "XMLHttpRequest")
+		referer := strings.TrimRight(c.MobileAuthURL, "/") + "/"
+		if referer != "/" {
+			headers.Set("Referer", referer)
+		}
+	}
+	status, _, body, err := getBodyHeaders(ctx, newClient(c, false), http.MethodGet, probeURL, nil, headers)
 	if err != nil {
 		return false, err.Error()
+	}
+	if isRadUserInfoURL(c.ProbeURL) {
+		if status < 200 || status >= 300 {
+			return false, fmt.Sprintf("HTTP %d", status)
+		}
+		online, detail := parseRadUserInfo(body)
+		logDebugf("rad_user_info state online=%t detail=%s", online, detail)
+		return online, detail
 	}
 	if status == http.StatusNoContent || (status >= 200 && status < 300 && len(strings.TrimSpace(string(body))) == 0) {
 		return true, fmt.Sprintf("HTTP %d", status)
@@ -1218,29 +1426,10 @@ func isGenericAuthenticationFailure(message string) bool {
 func authenticateWithBindingRecovery(c Config) (bool, string) {
 	ok, message := login(c)
 	shouldRecover := isUnboundAuthError(message)
-	if !shouldRecover && c.BindingOnAuthFailure {
-		// The SRun error text can be the generic "Authentication fail". Probe the
-		// status endpoint, but never treat an unavailable/unauthenticated probe
-		// as evidence of an unbound account: that would jump straight to the
-		// CAPTCHA flow after every ordinary login failure.
-		if isGenericAuthenticationFailure(message) {
-			state, checkMessage := checkBinding(c)
-			if state == BindingBound {
-				if checkMessage != "" {
-					message += "; binding check: " + checkMessage
-				}
-				return false, message
-			}
-			if state == BindingUnbound {
-				shouldRecover = true
-			} else {
-				if checkMessage != "" {
-					message += "; binding check: " + checkMessage
-				}
-				return false, message
-			}
-		}
-	}
+	// A generic "Authentication fail" is deliberately not enough to enter
+	// the 8800 self-service flow. The rad_user_info probe is used by probe()
+	// to determine online/offline state; it cannot prove that a carrier is
+	// unbound. Only explicit SRun not-bound markers may trigger OCR/binding.
 	if ok || !shouldRecover {
 		return ok, message
 	}
@@ -1266,6 +1455,9 @@ const (
 	BindingUnbound
 )
 
+// checkBinding is retained for compatibility with older callers/configs, but
+// is intentionally not used by the authentication path: /check requires an
+// authenticated 8800 session and returns “非法请求” anonymously.
 func checkBinding(c Config) (BindingState, string) {
 	if c.BindingCheckURL == "" {
 		return BindingUnknown, "binding_check_url is empty"
@@ -1286,6 +1478,9 @@ func checkBinding(c Config) (BindingState, string) {
 	text := strings.ToLower(string(body))
 	if status < 200 || status >= 300 {
 		return BindingUnknown, fmt.Sprintf("HTTP %d", status)
+	}
+	if strings.Contains(text, "非法请求") {
+		return BindingUnknown, "self-service /check rejected anonymous request (login required)"
 	}
 	// The self-service UI has changed route names over time. Accept common JSON
 	// and HTML spellings, while never treating an ordinary login page as bound.
@@ -1320,18 +1515,18 @@ func run(ctx context.Context, c Config, once bool) int {
 		first = false
 		online, detail := probe(c)
 		if online {
-			log.Printf("wired %s online (%s)", c.Interface, detail)
+			logInfof("wired %s online (%s)", c.Interface, detail)
 		} else {
 			if !lastLogin.IsZero() && time.Since(lastLogin) < time.Duration(c.LoginCooldown*float64(time.Second)) {
-				log.Printf("wired connection offline (%s); login cooldown active", detail)
+				logInfof("wired connection offline (%s); login cooldown active", detail)
 			} else {
 				lastLogin = time.Now()
-				log.Printf("wired connection offline (%s); trying direct mobile authentication", detail)
+				logInfof("wired connection offline (%s); trying direct mobile authentication", detail)
 				ok, res := authenticateWithBindingRecovery(c)
 				if ok {
-					log.Printf("mobile authentication succeeded: %s", res)
+					logInfof("mobile authentication succeeded: %s", res)
 				} else {
-					log.Printf("mobile authentication failed: %s", res)
+					logWarnf("mobile authentication failed: %s", res)
 				}
 			}
 		}
@@ -1350,10 +1545,20 @@ func run(ctx context.Context, c Config, once bool) int {
 func main() {
 	path := flag.String("config", "config.json", "JSON configuration file")
 	once := flag.Bool("once", false, "run one check and exit")
+	logLevelFlag := flag.String("log-level", "", "log level: error, warn, info or debug (overrides config/environment)")
 	flag.Parse()
 	c, err := loadConfig(*path)
 	if err != nil {
-		log.Printf("%v", err)
+		logErrorf("%v", err)
+		os.Exit(2)
+	}
+	if *logLevelFlag != "" {
+		if err := setLogLevel(*logLevelFlag); err != nil {
+			logErrorf("%v", err)
+			os.Exit(2)
+		}
+	} else if err := setLogLevel(c.LogLevel); err != nil {
+		logErrorf("%v", err)
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
