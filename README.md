@@ -25,7 +25,9 @@ The example pulls `athbe1337/domnet:latest`, uses host networking, grants
 `NET_RAW` for Linux `SO_BINDTODEVICE`, and keeps the self-service cookie in a
 named volume. The image defaults to the OpenWrt WAN device `eno1`; change
 `DOMNET_INTERFACE` in `.env` only when the device has another name. Leaving
-`DOMNET_SOURCE_IP` empty is the recommended DHCP configuration.
+`DOMNET_SOURCE_IP` empty is the recommended DHCP configuration. This image
+includes the Go DdddOCR backend, its ONNX Runtime and the CAPTCHA model, so no
+host-side Tesseract package or OCR bind mount is needed.
 
 `DOMNET_*` variables override values from the optional JSON file. If the file
 specified by `--config` does not exist, the program starts with built-in
@@ -44,9 +46,9 @@ flags and pass the variables with `--env-file .env`.
 
 For a local (non-container) build, the same source still produces a fully
 static binary with `CGO_ENABLED=0`. It uses the external OCR hook (or a system
-`tesseract`) when a CAPTCHA must be solved. To use the bundled Go DdddOCR
-backend instead, build the tagged variant and deploy the ONNX Runtime shared
-object plus model files alongside it:
+`tesseract`) when a CAPTCHA must be solved. To use the Go DdddOCR backend
+locally, build the tagged variant and deploy the ONNX Runtime shared object plus
+model files alongside it:
 
 ```sh
 CGO_ENABLED=0 go build -tags ddddocr -trimpath -ldflags='-s -w' -o domnet-ocr .
@@ -80,17 +82,28 @@ already-bound *different* account is never removed unless
 `binding_cookie_file` to a mode-600 path to persist the self-service cookie and
 avoid logging in (and solving a CAPTCHA) on every process restart.
 
-The UESTC mobile endpoint currently returns the generic pair
-`error=login_error`, `error_msg=Authentication fail` when the account is not
-usable. The supplied credentials are assumed to be valid, so the default
-`binding_on_auth_failure: true` performs the cheap `/check` probe and then
-opens the authenticated 8800 carrier page when necessary. OCR is only used in
-that recovery path; normal successful keepalive checks never invoke it. Set
-`binding_on_auth_failure` to `false` if you prefer to disable automatic
-recovery (for example while diagnosing credentials).
+When OCR cannot produce four digits, domNet treats it like “看不清，换一张”:
+it requests a fresh CAPTCHA and retries up to three times. A hash mismatch or a
+server-side CAPTCHA rejection follows the same bounded refresh loop; persistent
+failures are reported and the next keepalive cycle can try again after the
+normal login cooldown.
 
-The CAPTCHA command is intentionally external by default so the main program
-remains a small static Go binary. The command is executed without a shell; use
+The UESTC mobile endpoint may return the generic pair
+`error=login_error`, `error_msg=Authentication fail`. With
+`binding_on_auth_failure: true`, domNet performs the cheap `/check` probe, but
+enters the authenticated 8800 page only when that probe explicitly reports an
+unbound carrier. A redirect, timeout, or otherwise unknown status is treated as
+an ordinary authentication failure and never invokes CAPTCHA OCR. Set
+`binding_on_auth_failure` to `false` to disable even this additional probe.
+
+The portal's explicit unbound response is also recognized: `E2555` (the
+frontend translates this to “未绑定运营商帐号”) and
+`E2901: (Third party -101)User name or password is empty.` (translated to
+“请绑定运营商账号之后再进行认证操作”). These codes are distinct from a
+plain bad-password or network error, so only them can start the binding flow.
+
+The CAPTCHA command is intentionally external for the untagged/local binary so
+that it remains a small static Go executable. The command is executed without a shell; use
 `{image}` for the temporary PNG path, or omit it to append the path as the
 final argument. It must print the four digits, for example:
 
@@ -99,7 +112,8 @@ final argument. It must print the four digits, for example:
 ```
 
 If all of `captcha_ocr_runtime`, `captcha_ocr_model` and `captcha_ocr_dict` are
-set, the `domnet-ocr` tagged binary uses the in-process Go DdddOCR engine. This
+set, the `domnet-ocr` tagged binary (the image's default build) uses the
+in-process Go DdddOCR engine. This
 path is compiled with `CGO_ENABLED=0`, but loads the ONNX Runtime `.so` and
 model files at runtime. The ordinary static `domnet` binary reports a clear
 error if those fields are set; use `captcha_ocr_command` there instead. The

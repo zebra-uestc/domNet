@@ -65,9 +65,10 @@ type Config struct {
 	BindingCheckURL   string  `json:"binding_check_url"`
 	BindingCookieFile string  `json:"binding_cookie_file"`
 	BindingAutoRebind bool    `json:"binding_auto_rebind"`
-	// The mobile portal's generic "Authentication fail" response is ambiguous.
-	// The supplied credentials are assumed valid, so recovery is enabled by
-	// default; set this false to disable automatic 8800 binding recovery.
+	// For a generic SRun "Authentication fail", optionally probe the 8800
+	// self-service status. Recovery is allowed only when that probe explicitly
+	// reports an unbound carrier (or SRun itself returned a not-bound marker).
+	// Set this false to skip the additional probe entirely.
 	BindingOnAuthFailure bool   `json:"binding_on_auth_failure"`
 	CaptchaOCRCommand    string `json:"captcha_ocr_command"`
 	CaptchaOCRRuntime    string `json:"captcha_ocr_runtime"`
@@ -718,8 +719,13 @@ func (s *campusSession) authenticate(ctx context.Context) error {
 	if s.c.CampusUsername == "" || s.c.CampusPassword == "" {
 		return errors.New("campus_username and campus_password are required for binding management")
 	}
+	// A CAPTCHA that cannot be read is equivalent to a person pressing the
+	// image to request a new one. Keep this bounded so a broken OCR runtime or
+	// an unavailable portal cannot spin forever (and consume the whole binding
+	// recovery context).
+	const maxCaptchaAttempts = 3
 	var lastErr error
-	for attempt := 1; attempt <= 3; attempt++ {
+	for attempt := 1; attempt <= maxCaptchaAttempts; attempt++ {
 		status, _, page, err := s.request(ctx, http.MethodGet, "/", nil, "")
 		if err != nil {
 			return fmt.Errorf("campus login page: %w", err)
@@ -755,7 +761,11 @@ func (s *campusSession) authenticate(ctx context.Context) error {
 		}
 		code, err := s.recognizeCaptcha(ctx, captcha)
 		if err != nil {
-			return err
+			// Do not consume the current CAPTCHA with a login submission when OCR
+			// could not produce four digits. The next iteration requests a fresh
+			// image through /site/captcha?refresh=1 before trying again.
+			lastErr = fmt.Errorf("captcha OCR attempt %d/%d: %w", attempt, maxCaptchaAttempts, err)
+			continue
 		}
 		if expectedHash != 0 && captchaHash(code) != expectedHash {
 			lastErr = fmt.Errorf("OCR result rejected by captcha hash (got %d, expected %d)", captchaHash(code), expectedHash)
@@ -801,6 +811,9 @@ func (s *campusSession) authenticate(ctx context.Context) error {
 			return errors.New("campus login was redirected back to login page")
 		}
 		return nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("captcha authentication failed after %d attempts", maxCaptchaAttempts)
 	}
 	return lastErr
 }
@@ -1138,6 +1151,7 @@ func login(c Config) (bool, string) {
 	body := string(response)
 	e := strings.ToLower(field(body, "error"))
 	res := strings.ToLower(field(body, "res"))
+	ecode := strings.TrimSpace(field(body, "ecode"))
 	msg := field(body, "error_msg")
 	if msg == "" {
 		msg = field(body, "error")
@@ -1148,12 +1162,21 @@ func login(c Config) (bool, string) {
 	if msg == "" {
 		msg = body
 	}
+	// Some SRun deployments expose the useful carrier state only in `ecode`
+	// (for example E2555 = “未绑定运营商帐号”) and leave error_msg empty. Keep
+	// that code in the returned message so the recovery classifier can make a
+	// positive decision without treating every login_error as unbound.
+	if ecode != "" && ecode != "0" && !strings.Contains(strings.ToLower(msg), strings.ToLower(ecode)) {
+		msg = ecode + ": " + msg
+	}
 	return false, msg
 }
 
 // isUnboundAuthError deliberately matches only explicit "not bound" errors
-// returned by the mobile portal.  Other failures (bad credentials, timeouts,
-// server errors, etc.) must not trigger a self-service login and CAPTCHA OCR.
+// returned by the mobile portal. In particular, the current frontend maps
+// E2555 and E2901/Third party -101 (UserNameOrPasswordIsEmpty) to “请绑定运营商
+// 账号之后再进行认证操作”. Other failures (bad credentials, timeouts, server
+// errors, etc.) must not trigger a self-service login and CAPTCHA OCR.
 func isUnboundAuthError(message string) bool {
 	text := strings.ToLower(stripHTML(strings.TrimSpace(message)))
 	if text == "" {
@@ -1161,9 +1184,16 @@ func isUnboundAuthError(message string) bool {
 	}
 	for _, marker := range []string{
 		"未绑定",
+		"请绑定运营商账号之后再进行认证",
+		"请绑定运营商帐号之后再进行认证",
 		"账号未绑定",
 		"用户未绑定",
 		"未绑定运营商",
+		"e2555",
+		"e2901: (third party -101)",
+		"e2901:(thirdparty-101)",
+		"third party -101",
+		"thirdparty-101",
 		"operator not bound",
 		"carrier not bound",
 		"not bound",
@@ -1181,19 +1211,18 @@ func isGenericAuthenticationFailure(message string) bool {
 	return strings.EqualFold(strings.TrimSpace(stripHTML(message)), "authentication fail")
 }
 
-// authenticateWithBindingRecovery follows the low-OCR path: try SRun login
-// first, and only enter the 8800 self-service flow when SRun explicitly says
-// that the account has no carrier binding.  A successful binding is followed
-// by one fresh SRun login attempt.
+// authenticateWithBindingRecovery always attempts the inexpensive SRun login
+// first. The CAPTCHA-bearing 8800 flow is entered only after an explicit
+// "unbound" result, either from SRun or from the optional self-service probe.
+// A successful binding is followed by one fresh SRun login attempt.
 func authenticateWithBindingRecovery(c Config) (bool, string) {
 	ok, message := login(c)
 	shouldRecover := isUnboundAuthError(message)
 	if !shouldRecover && c.BindingOnAuthFailure {
-		// The SRun error text is ambiguous.  The default deployment assumes the
-		// supplied credentials are valid, so use the inexpensive self-service
-		// probe as a hint and continue to the authenticated carrier page when
-		// the probe cannot be used without a session.  This keeps normal online
-		// checks OCR-free while allowing an unbound account to recover.
+		// The SRun error text can be the generic "Authentication fail". Probe the
+		// status endpoint, but never treat an unavailable/unauthenticated probe
+		// as evidence of an unbound account: that would jump straight to the
+		// CAPTCHA flow after every ordinary login failure.
 		if isGenericAuthenticationFailure(message) {
 			state, checkMessage := checkBinding(c)
 			if state == BindingBound {
@@ -1202,7 +1231,14 @@ func authenticateWithBindingRecovery(c Config) (bool, string) {
 				}
 				return false, message
 			}
-			shouldRecover = true
+			if state == BindingUnbound {
+				shouldRecover = true
+			} else {
+				if checkMessage != "" {
+					message += "; binding check: " + checkMessage
+				}
+				return false, message
+			}
 		}
 	}
 	if ok || !shouldRecover {
@@ -1290,7 +1326,7 @@ func run(ctx context.Context, c Config, once bool) int {
 				log.Printf("wired connection offline (%s); login cooldown active", detail)
 			} else {
 				lastLogin = time.Now()
-				log.Printf("wired connection offline (%s); trying mobile authentication", detail)
+				log.Printf("wired connection offline (%s); trying direct mobile authentication", detail)
 				ok, res := authenticateWithBindingRecovery(c)
 				if ok {
 					log.Printf("mobile authentication succeeded: %s", res)

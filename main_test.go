@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"image"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -82,18 +83,44 @@ func TestLoadConfigEnvironmentOnly(t *testing.T) {
 }
 
 func TestUnboundAuthError(t *testing.T) {
-	for _, message := range []string{"用户未绑定运营商", "carrier not bound", "unbound"} {
+	for _, message := range []string{
+		"用户未绑定运营商",
+		"carrier not bound",
+		"unbound",
+		"E2555",
+		"E2901: (Third party -101)User name or password is empty.",
+		"请绑定运营商账号之后再进行认证操作",
+	} {
 		if !isUnboundAuthError(message) {
 			t.Fatalf("expected unbound marker for %q", message)
 		}
 	}
-	for _, message := range []string{"Authentication fail", "密码错误", "network timeout", "账号已绑定"} {
+	for _, message := range []string{
+		"Authentication fail",
+		"密码错误",
+		"network timeout",
+		"账号已绑定",
+		// This text without the SRun third-party -101 code can be a genuine
+		// bad-credentials response and must not trigger CAPTCHA binding.
+		"User name or password is empty",
+	} {
 		if isUnboundAuthError(message) {
 			t.Fatalf("unexpected unbound marker for %q", message)
 		}
 	}
 	if !isGenericAuthenticationFailure("Authentication fail") || isGenericAuthenticationFailure("密码错误") {
 		t.Fatal("generic authentication failure matching is incorrect")
+	}
+}
+
+func TestUnboundAuthErrorFromSrunResponse(t *testing.T) {
+	// The current portal returns this JSONP payload for an account that has no
+	// carrier binding; the browser's lang.js translates the error to the
+	// “请绑定运营商账号之后再进行认证操作” message.
+	body := `domnet({"ecode":"E2901","error":"login_error","error_msg":"E2901: (Third party -101)User name or password is empty.","res":"login_error"})`
+	message := field(body, "error_msg")
+	if message == "" || !isUnboundAuthError(message) {
+		t.Fatalf("SRun unbound response was not recognized: message=%q", message)
 	}
 }
 
@@ -156,6 +183,87 @@ func TestRecognizeCaptchaCommand(t *testing.T) {
 	got, err := recognizeCaptcha(context.Background(), png, cmdPath+" {image}", time.Second)
 	if err != nil || got != "8420" {
 		t.Fatalf("OCR command: got=%q err=%v", got, err)
+	}
+}
+
+type sequenceCaptchaEngine struct {
+	results []string
+	calls   int
+}
+
+func (e *sequenceCaptchaEngine) Classification(image.Image) (string, error) {
+	e.calls++
+	if len(e.results) == 0 {
+		return "", nil
+	}
+	result := e.results[0]
+	e.results = e.results[1:]
+	return result, nil
+}
+
+func (e *sequenceCaptchaEngine) Destroy() {}
+
+func TestCampusAuthenticateRetriesUnreadableCaptcha(t *testing.T) {
+	// This is a deliberately small valid PNG; the fake OCR engine below lets
+	// the test exercise the refresh/retry control flow without requiring ONNX.
+	png, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const page = `<input type="hidden" name="_csrf-8800" value="csrf-x"><input type="hidden" id="public" value="-----BEGIN PUBLIC KEY-----
+MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCx8kW9LHA7s4dOn9Cx47fVVF/H
+LYTk2+8KMhaSu9heNrIY6uc1tH3V4piXrBkt/CXyoaMokoOmTGmSytnLDQvDDqFq
+YJf/yehu7pgUtjHSGEYkZU4vIkWZKHbIPtIuL+dY0jdLCI1H4I0ebehu7TAb5F01
+5brrsSL/J43eN9k9PwIDAQAB
+-----END PUBLIC KEY-----"><img id="loginform-verifycode-image" src="/site/captcha?v=initial">`
+
+	pageRequests, refreshRequests, captchaRequests, validateRequests := 0, 0, 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/":
+			pageRequests++
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(page))
+		case r.Method == http.MethodGet && r.URL.Path == "/site/captcha" && r.URL.Query().Get("refresh") == "1":
+			refreshRequests++
+			_, _ = w.Write([]byte(`{"url":"/site/captcha?v=refreshed"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/site/captcha":
+			captchaRequests++
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(png)
+		case r.Method == http.MethodPost && r.URL.Path == "/site/validate-user":
+			validateRequests++
+			_, _ = w.Write([]byte(`{"success":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/":
+			w.Header().Set("Location", "/dashboard")
+			w.WriteHeader(http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	engine := &sequenceCaptchaEngine{results: []string{"", "", "1234"}}
+	client := server.Client()
+	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+	s := &campusSession{
+		c: Config{
+			CampusAuthURL:     server.URL,
+			CampusUsername:    "campus",
+			CampusPassword:    "password",
+			CaptchaOCRRuntime: "test-runtime",
+			CaptchaOCRModel:   "test-model",
+			CaptchaOCRDict:    "test-dict",
+		},
+		base:   server.URL,
+		client: client,
+		ocr:    engine,
+	}
+	if err := s.authenticate(context.Background()); err != nil {
+		t.Fatalf("authenticate should succeed after refreshing CAPTCHA: %v", err)
+	}
+	if engine.calls != 3 || pageRequests != 3 || refreshRequests != 3 || captchaRequests != 3 || validateRequests != 1 {
+		t.Fatalf("unexpected retry sequence: OCR=%d page=%d refresh=%d captcha=%d validate=%d", engine.calls, pageRequests, refreshRequests, captchaRequests, validateRequests)
 	}
 }
 
