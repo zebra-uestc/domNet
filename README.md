@@ -34,6 +34,44 @@ specified by `--config` does not exist, the program starts with built-in
 defaults and accepts a complete environment-only configuration, as used by
 the Compose example. The full variable list mirrors `config.example.json`.
 
+## Campus portal at 10.253.0.237
+
+The campus portal uses the same SRun challenge, HMAC-MD5, SRBX1 info encoding
+and SHA-1 checksum as the mobile portal. It uses AC ID `1` and the original
+campus username without the mobile `@cmcc` suffix. Set these values in `.env`
+for a wired campus connection (replace `enp3s0` with the actual device):
+
+```dotenv
+DOMNET_AUTH_MODE=campus
+DOMNET_INTERFACE=enp3s0
+DOMNET_SOURCE_IP=
+DOMNET_MOBILE_AUTH_URL=http://10.253.0.237
+DOMNET_MOBILE_AC_ID=1
+DOMNET_PROBE_URL=http://10.253.0.237/cgi-bin/rad_user_info
+```
+
+Set `DOMNET_CAMPUS_USERNAME` and `DOMNET_CAMPUS_PASSWORD` to the campus
+credentials. The `MOBILE_AUTH_URL` and `MOBILE_AC_ID` names are retained for
+compatibility; they select the SRun endpoint in either mode. Campus mode does
+not use carrier credentials or enter the 8800 carrier binding flow. The
+default mode remains `mobile` for existing deployments.
+
+The interface must already have an IPv4 address and a route to the portal;
+an Ethernet link with only a `169.254.*` address needs DHCP or the network's
+static address configuration before authentication. Requests remain bound to
+the configured interface even when Wi-Fi supplies the default route.
+
+After login, domNet checks the online status through the same interface up
+to three times, one second apart. `--once` exits with status `0` only when the
+online probe succeeds, `1` when the connection remains offline, and `2` for a
+configuration error. A successful login response alone is not an online check.
+Native runs need `DOMNET_*` variables exported into the process environment;
+the binary does not automatically read `.env`. Compose loads it via `env_file`.
+Build the updated source locally to use this mode; an older prebuilt image
+does not include it.
+
+## Building and running
+
 To build the image locally instead of pulling it:
 
 ```sh

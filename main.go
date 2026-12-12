@@ -106,6 +106,7 @@ func logInfof(format string, args ...interface{})  { logAt(logInfo, format, args
 func logDebugf(format string, args ...interface{}) { logAt(logDebug, format, args...) }
 
 type Config struct {
+	AuthMode          string  `json:"auth_mode"`
 	Interface         string  `json:"interface"`
 	SourceIP          string  `json:"source_ip"`
 	ProbeURL          string  `json:"probe_url"`
@@ -206,6 +207,7 @@ func applyEnvironment(c *Config) error {
 		return nil
 	}
 
+	setString("DOMNET_AUTH_MODE", &c.AuthMode)
 	setString("DOMNET_INTERFACE", &c.Interface)
 	setString("DOMNET_SOURCE_IP", &c.SourceIP)
 	setString("DOMNET_PROBE_URL", &c.ProbeURL)
@@ -270,8 +272,22 @@ func loadConfig(path string) (Config, error) {
 	if err := applyEnvironment(&c); err != nil {
 		return c, err
 	}
-	if c.Interface == "" || c.ProbeURL == "" || c.MobileAuthURL == "" || c.MobileUsername == "" || c.MobilePassword == "" {
-		return c, errors.New("interface, probe_url, mobile_auth_url, mobile_username and mobile_password are required")
+	c.AuthMode = strings.ToLower(strings.TrimSpace(c.AuthMode))
+	if c.AuthMode == "" {
+		c.AuthMode = "mobile"
+	}
+	if c.AuthMode != "mobile" && c.AuthMode != "campus" {
+		return c, errors.New("auth_mode must be mobile or campus")
+	}
+	if c.Interface == "" || c.ProbeURL == "" || c.MobileAuthURL == "" {
+		return c, errors.New("interface, probe_url and mobile_auth_url are required")
+	}
+	if c.AuthMode == "campus" {
+		if strings.TrimSpace(c.CampusUsername) == "" || c.CampusPassword == "" {
+			return c, errors.New("campus mode requires campus_username and campus_password")
+		}
+	} else if c.MobileUsername == "" || c.MobilePassword == "" {
+		return c, errors.New("mobile mode requires mobile_username and mobile_password")
 	}
 	if strings.TrimSpace(c.SourceIP) != "" && net.ParseIP(strings.TrimSpace(c.SourceIP)) == nil {
 		return c, fmt.Errorf("source_ip %q is not a valid IP address", c.SourceIP)
@@ -528,6 +544,27 @@ func probe(c Config) (bool, string) {
 		return true, fmt.Sprintf("HTTP %d", status)
 	}
 	return false, fmt.Sprintf("HTTP %d", status)
+}
+
+// SRun's online table can lag behind the login acknowledgment. Match the
+// browser's bounded polling instead of reporting success from the login alone.
+func confirmOnline(ctx context.Context, c Config) (bool, string) {
+	var detail string
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return false, ctx.Err().Error()
+			case <-time.After(time.Second):
+			}
+		}
+		online, message := probe(c)
+		detail = message
+		if online {
+			return true, detail
+		}
+	}
+	return false, detail
 }
 
 func field(body, name string) string {
@@ -1350,6 +1387,9 @@ func ensureBinding(c Config) (BindingState, string, error) {
 // existing configurations: the unified campus account is also the SRun
 // account, with the portal's mobile domain @cmcc unless overridden.
 func mobileLoginCredentials(c Config) (string, string) {
+	if c.AuthMode == "campus" {
+		return strings.TrimSpace(c.CampusUsername), c.CampusPassword
+	}
 	user := strings.TrimSpace(c.MobileLoginUsername)
 	password := c.MobileLoginPassword
 	if user == "" {
@@ -1525,6 +1565,9 @@ func isGenericAuthenticationFailure(message string) bool {
 // A successful binding is followed by one fresh SRun login attempt.
 func authenticateWithBindingRecovery(c Config) (bool, string) {
 	ok, message := login(c)
+	if c.AuthMode == "campus" {
+		return ok, message
+	}
 	shouldRecover := isUnboundAuthError(message)
 	// A generic "Authentication fail" is deliberately not enough to enter
 	// the 8800 self-service flow. The rad_user_info probe is used by probe()
@@ -1621,16 +1664,27 @@ func run(ctx context.Context, c Config, once bool) int {
 				logInfof("wired connection offline (%s); login cooldown active", detail)
 			} else {
 				lastLogin = time.Now()
-				logInfof("wired connection offline (%s); trying direct mobile authentication", detail)
+				logInfof("wired connection offline (%s); trying direct SRun authentication", detail)
 				ok, res := authenticateWithBindingRecovery(c)
 				if ok {
-					logInfof("mobile authentication succeeded: %s", res)
+					logInfof("SRun authentication accepted: %s", debugBody([]byte(res)))
+					// Confirm the session through the same bound interface. HTTP 200
+					// or a login acknowledgment alone does not prove it is online.
+					online, detail = confirmOnline(ctx, c)
+					if online {
+						logInfof("wired %s online after authentication (%s)", c.Interface, detail)
+					} else {
+						logWarnf("SRun accepted login but wired session is not online (%s)", detail)
+					}
 				} else {
-					logWarnf("mobile authentication failed: %s", res)
+					logWarnf("SRun authentication failed: %s", debugBody([]byte(res)))
 				}
 			}
 		}
 		if once {
+			if !online {
+				return 1
+			}
 			break
 		}
 		select {
@@ -1663,5 +1717,5 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	run(ctx, c, *once)
+	os.Exit(run(ctx, c, *once))
 }

@@ -1,4 +1,5 @@
 {
+  "auth_mode": "mobile",
   "interface": "eno1",
   "source_ip": "",
   "probe_url": "http://10.253.0.235/cgi-bin/rad_user_info",

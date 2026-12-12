@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -54,6 +55,95 @@ func TestMobileLoginCredentialsFallback(t *testing.T) {
 	})
 	if user != "login@custom" || password != "login-pass" {
 		t.Fatalf("explicit SRun credentials were not preferred: user=%q password=%q", user, password)
+	}
+}
+
+func TestCampusLoginCredentials(t *testing.T) {
+	user, password := mobileLoginCredentials(Config{
+		AuthMode: "campus", CampusUsername: " campus-user ", CampusPassword: "campus-pass",
+		MobileLoginUsername: "mobile@cmcc", MobileLoginPassword: "mobile-pass",
+	})
+	if user != "campus-user" || password != "campus-pass" {
+		t.Fatal("campus mode must use the bare campus account without a carrier suffix")
+	}
+}
+
+func TestCampusConfig(t *testing.T) {
+	t.Setenv("DOMNET_AUTH_MODE", "campus")
+	t.Setenv("DOMNET_CAMPUS_USERNAME", "campus-user")
+	t.Setenv("DOMNET_CAMPUS_PASSWORD", "campus-pass")
+	t.Setenv("DOMNET_MOBILE_USERNAME", "")
+	t.Setenv("DOMNET_MOBILE_PASSWORD", "")
+	path := filepath.Join(t.TempDir(), "missing.json")
+	if c, err := loadConfig(path); err != nil || c.AuthMode != "campus" {
+		t.Fatalf("campus mode should not require carrier credentials: %v", err)
+	}
+	t.Setenv("DOMNET_CAMPUS_PASSWORD", "")
+	if _, err := loadConfig(path); err == nil {
+		t.Fatal("campus mode must require its own password")
+	}
+	t.Setenv("DOMNET_AUTH_MODE", "unknown")
+	if _, err := loadConfig(path); err == nil {
+		t.Fatal("invalid authentication mode must be rejected")
+	}
+}
+
+func TestCampusOnceVerifiesSession(t *testing.T) {
+	for _, tc := range []struct {
+		name, response     string
+		onlineAt, wantExit int
+	}{
+		{"delayed online", `{"error":"ok","suc_msg":"login_ok"}`, 3, 0},
+		{"accepted but offline", `{"error":"ok","suc_msg":"login_ok"}`, 0, 1},
+		{"campus error never starts binding", `{"error":"login_error","ecode":"E2555"}`, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var checks, logins atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				switch r.URL.Path {
+				case "/cgi-bin/rad_user_info":
+					n := checks.Add(1)
+					if tc.onlineAt > 0 && int(n) >= tc.onlineAt {
+						_, _ = w.Write([]byte(`domnet({"error":"ok","user_name":"campus-user","online_ip":"192.0.2.82"})`))
+					} else {
+						_, _ = w.Write([]byte(`domnet({"error":"not_online_error"})`))
+					}
+				case "/srun_portal_pc":
+					if q.Get("ac_id") != "1" {
+						t.Error("wrong campus AC ID")
+					}
+					_, _ = w.Write([]byte(`var CONFIG = {ip: "192.0.2.82"};`))
+				case "/cgi-bin/get_challenge":
+					if q.Get("username") != "campus-user" || q.Get("ip") != "192.0.2.82" {
+						t.Error("challenge must use the campus account and portal client IP")
+					}
+					_, _ = w.Write([]byte(`jQuery_domnet({"challenge":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"})`))
+				case "/cgi-bin/srun_portal":
+					logins.Add(1)
+					if q.Get("action") != "login" || q.Get("username") != "campus-user" || q.Get("ac_id") != "1" || q.Get("ip") != "192.0.2.82" || !strings.HasPrefix(q.Get("info"), "{SRBX1}") || !strings.HasPrefix(q.Get("password"), "{MD5}") {
+						t.Error("incorrect campus login parameters")
+					}
+					_, _ = w.Write([]byte("jQuery_domnet(" + tc.response + ")"))
+				default:
+					t.Error("campus authentication must never call the carrier self-service routes")
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			c := defaultConfig()
+			c.AuthMode, c.Interface = "campus", "lo"
+			c.CampusUsername, c.CampusPassword = "campus-user", "campus-pass"
+			c.MobileAuthURL, c.MobileACID = server.URL, "1"
+			c.CampusAuthURL = server.URL
+			c.ProbeURL = server.URL + "/cgi-bin/rad_user_info"
+			if got := run(context.Background(), c, true); got != tc.wantExit {
+				t.Fatalf("once exit = %d, want %d", got, tc.wantExit)
+			}
+			if logins.Load() != 1 {
+				t.Fatal("expected exactly one login attempt")
+			}
+		})
 	}
 }
 
