@@ -65,7 +65,7 @@ WebUI 保存的 settings.json > 进程环境变量 > .env > 内置默认值
 | `DOMNET_REQUEST_TIMEOUT` | `8` | 单次 HTTP 请求超时，1–60 秒 |
 | `DOMNET_LOGIN_COOLDOWN` | `60` | 两次认证至少间隔，10–3600 秒 |
 | `DOMNET_WEB_LISTEN` | `127.0.0.1:8080` | WebUI 监听地址，仅启动时读取 |
-| `DOMNET_WEB_PASSWORD` | 空 | 独立管理密码，空值时生成文件，至少 12 字符 |
+| `DOMNET_WEB_PASSWORD` | 空 | 独立管理密码，无最小长度限制；空值时使用密码文件，不存在则自动生成 |
 | `DOMNET_DATA_DIR` | `./data` | 数据目录，仅启动时读取 |
 
 旧版 `DOMNET_MOBILE_*`、`DOMNET_AUTH_MODE`、`DOMNET_CAPTCHA_*`、`DOMNET_BINDING_*`、`DOMNET_CAMPUS_AUTH_URL` 等配置已不再使用。认证服务器和 AC ID 在这个验证分支中固定，不需要配置。

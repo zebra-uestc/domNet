@@ -36,16 +36,13 @@ type webServer struct {
 
 func adminPassword(dir, configured string) (string, error) {
 	if configured != "" {
-		if len(configured) < 12 {
-			return "", errors.New("DOMNET_WEB_PASSWORD 至少需要 12 个字符")
-		}
 		return configured, nil
 	}
 	path := filepath.Join(dir, "web-password")
 	data, err := os.ReadFile(path)
 	if err == nil {
 		password := strings.TrimSpace(string(data))
-		if len(password) < 12 {
+		if password == "" {
 			return "", errors.New("web-password 文件内容无效")
 		}
 		if err = os.Chmod(path, 0600); err != nil {

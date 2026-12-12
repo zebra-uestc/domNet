@@ -172,8 +172,32 @@ func TestAdminPasswordPersistence(t *testing.T) {
 	if got, err := adminPassword(dir, "explicit-admin-password"); err != nil || got != "explicit-admin-password" {
 		t.Fatal("environment admin password must override file")
 	}
-	if _, err := adminPassword(dir, "short"); err == nil {
-		t.Fatal("short admin password accepted")
+	for _, password := range []string{"x", "short", "test@campus"} {
+		got, err := adminPassword(dir, password)
+		if err != nil || got != password {
+			t.Fatal("nonempty configured passwords must be accepted regardless of length")
+		}
+		m, err := newMonitor(t.TempDir(), testConfig(), &fakeAuth{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := newWebServer(m, got)
+		body, _ := json.Marshal(map[string]string{"password": password})
+		if w := webRequest(h, "POST", "/api/login", string(body), nil, ""); w.Code != 200 {
+			t.Fatal("short configured password must work for WebUI login")
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "web-password"), []byte("x\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := adminPassword(dir, ""); err != nil || got != "x" {
+		t.Fatal("short persisted password must be accepted")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "web-password"), []byte("\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adminPassword(dir, ""); err == nil {
+		t.Fatal("empty persisted password must remain invalid")
 	}
 }
 
