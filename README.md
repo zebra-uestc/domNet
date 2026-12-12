@@ -1,222 +1,137 @@
 # domNet
 
-`domNet` is a small Go keepalive for a wired UESTC SRun connection. It binds
-every portal request to the configured WAN interface (the Docker image defaults
-to `eno1`), so traffic cannot accidentally leave through another interface.
-The WAN address may be DHCP-managed: leave `source_ip` empty and the kernel
-will select the current address on that interface. The default binary has no
-CGO runtime dependency and is built statically.
+面向 `http://10.253.0.237` 的校园网有线认证与监控工具。Go 单二进制，内嵌中文 WebUI，无外部前端资源、数据库服务或 OCR 运行时依赖。本分支固定使用 AC ID `1` 和原始校园账号，已移除运营商认证、账号绑定和 8800 自服务流程。
 
-## Docker Compose deployment
+该入口已实际验证不要求图形验证码，采用原生二进制部署。若服务端以后启用验证码，程序会显示“需要图形验证码”并暂停自动认证重试；当前版本不含识别能力，也不提供未经验证的 Docker OCR 方案。届时应先适配其验证码流程，再改用包含视觉识别依赖的 Docker 镜像。
 
-The repository includes [`docker-compose.example.yml`](./docker-compose.example.yml)
-and [`.env.example`](./.env.example). Compose passes all settings, including
-the two passwords, as environment variables; no real `config.json` needs to
-be mounted or committed:
+## 快速开始
+
+需要 Linux，以及已获取地址、能访问认证服务器的以太网接口。
 
 ```sh
+# 构建需要 Go 1.24.4 或更新版本；运行时只需要这个二进制。
+CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o domnet .
 cp .env.example .env
-# edit DOMNET_CAMPUS_PASSWORD and DOMNET_MOBILE_PASSWORD
 chmod 600 .env
-docker compose -f docker-compose.example.yml up -d
+# 编辑 .env，填写 DOMNET_CAMPUS_USERNAME / DOMNET_CAMPUS_PASSWORD 和接口名。
+./domnet
 ```
 
-The example pulls `athbe1337/domnet:latest`, uses host networking, grants
-`NET_RAW` for Linux `SO_BINDTODEVICE`, and keeps the self-service cookie in a
-named volume. The image defaults to the OpenWrt WAN device `eno1`; change
-`DOMNET_INTERFACE` in `.env` only when the device has another name. Leaving
-`DOMNET_SOURCE_IP` empty is the recommended DHCP configuration. This image
-includes the Go DdddOCR backend, its ONNX Runtime and the CAPTCHA model, so no
-host-side Tesseract package or OCR bind mount is needed.
-
-`DOMNET_*` variables override values from the optional JSON file. If the file
-specified by `--config` does not exist, the program starts with built-in
-defaults and accepts a complete environment-only configuration, as used by
-the Compose example. The full variable list mirrors `config.example.json`.
-
-## Campus portal at 10.253.0.237
-
-The campus portal uses the same SRun challenge, HMAC-MD5, SRBX1 info encoding
-and SHA-1 checksum as the mobile portal. It uses AC ID `1` and the original
-campus username without the mobile `@cmcc` suffix. Set these values in `.env`
-for a wired campus connection (replace `enp3s0` with the actual device):
-
-```dotenv
-DOMNET_AUTH_MODE=campus
-DOMNET_INTERFACE=enp3s0
-DOMNET_SOURCE_IP=
-DOMNET_MOBILE_AUTH_URL=http://10.253.0.237
-DOMNET_MOBILE_AC_ID=1
-DOMNET_PROBE_URL=http://10.253.0.237/cgi-bin/rad_user_info
-```
-
-Set `DOMNET_CAMPUS_USERNAME` and `DOMNET_CAMPUS_PASSWORD` to the campus
-credentials. The `MOBILE_AUTH_URL` and `MOBILE_AC_ID` names are retained for
-compatibility; they select the SRun endpoint in either mode. Campus mode does
-not use carrier credentials or enter the 8800 carrier binding flow. The
-default mode remains `mobile` for existing deployments.
-
-The interface must already have an IPv4 address and a route to the portal;
-an Ethernet link with only a `169.254.*` address needs DHCP or the network's
-static address configuration before authentication. Requests remain bound to
-the configured interface even when Wi-Fi supplies the default route.
-
-After login, domNet checks the online status through the same interface up
-to three times, one second apart. `--once` exits with status `0` only when the
-online probe succeeds, `1` when the connection remains offline, and `2` for a
-configuration error. A successful login response alone is not an online check.
-Native runs need `DOMNET_*` variables exported into the process environment;
-the binary does not automatically read `.env`. Compose loads it via `env_file`.
-Build the updated source locally to use this mode; an older prebuilt image
-does not include it.
-
-## Building and running
-
-To build the image locally instead of pulling it:
+打开 <http://127.0.0.1:8080>。如果未设置 `DOMNET_WEB_PASSWORD`，首次启动会生成管理密码，保存在 `data/web-password`：
 
 ```sh
-docker build -t domnet:latest .
-docker compose -f docker-compose.example.yml up -d
+cat data/web-password
 ```
 
-For a direct `docker run` deployment, use the same host-network and capability
-flags and pass the variables with `--env-file .env`.
-
-For a local (non-container) build, the same source still produces a fully
-static binary with `CGO_ENABLED=0`. It uses the external OCR hook (or a system
-`tesseract`) when a CAPTCHA must be solved. To use the Go DdddOCR backend
-locally, build the tagged variant and deploy the ONNX Runtime shared object plus
-model files alongside it:
+管理密码与校园网密码相互独立。也可以不预填校园账号，启动后在 WebUI 配置。默认只在本机监听；从另一台电脑管理可使用 SSH 转发：
 
 ```sh
-CGO_ENABLED=0 go build -tags ddddocr -trimpath -ldflags='-s -w' -o domnet-ocr .
+ssh -L 8080:127.0.0.1:8080 user@运行domnet的主机
 ```
 
-The supplied carrier account already includes `@cmccgx`; do not append another
-domain. `mobile_ac_id=3` is the UESTC mobile/residential portal. The unified
-campus account is used both for the 8800 self-service login and (with the
-`@cmcc` SRun domain) for direct portal authentication. The carrier account is
-used only by the 8800 binding form. Set `mobile_login_username/password` (or
-`DOMNET_MOBILE_LOGIN_USERNAME/PASSWORD`) when a deployment uses a separate
-SRun account; `mobile_login_domain` controls the suffix added to a bare login
-name and defaults to `@cmcc`.
+如需直接在可信局域网监听，可设置 `DOMNET_WEB_LISTEN=0.0.0.0:8080`。内置 WebUI 使用 HTTP，跨不可信网络时使用 SSH 转发或 HTTPS 反向代理。不要把它直接暴露到公网。
 
-Run one foreground cycle first (when the wired link is offline this cycle will
-attempt authentication and, when configured, binding recovery):
+## WebUI
+
+- 展示在线状态、实际在线账号、接口 IPv4、最近检查、认证和认证成功时间。
+- 修改校园账号、密码、接口、源地址、检查间隔、请求超时、认证冷却与自动认证开关。
+- 手动检查只读取会话；“立即认证”使用当前配置登录，也遵守认证冷却时间。
+- 密码留空保留原值。更换账号时必须填写对应的新密码，密码不回显到 API 或页面。
+- 自动保留最近 200 条状态变化、认证及配置事件，重启后可查看。
+- “恢复环境配置”删除 WebUI 覆盖，恢复本次启动时读取的环境配置。
+
+界面每 5 秒刷新一次，编辑中的表单不会被刷新覆盖。关闭浏览器不影响后台监控。
+
+## 配置优先级与存储
+
+认证配置优先级为：
+
+```text
+WebUI 保存的 settings.json > 进程环境变量 > .env > 内置默认值
+```
+
+首次启动没有 `settings.json`，因此使用环境配置；点击保存后，完整有效配置会作为覆盖写入文件。之后重启仍使用这份配置，不因环境变量变动而丢失账号修改。恢复环境配置后可重新使用环境变量；需要读取修改后的 `.env` 时重启程序。
+
+`.env` 作为数据解析，不会执行 shell 命令，也不会展开 `$变量`、反引号或反斜线。支持 `KEY=value` 以及包围整个值的单/双引号，不支持多行值和行尾注释。进程中已设置的同名变量优先。
+
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `DOMNET_INTERFACE` | `enp3s0` | 所有认证和探测请求绑定此接口 |
+| `DOMNET_SOURCE_IP` | 空 | DHCP 时留空，由内核选择接口地址 |
+| `DOMNET_CAMPUS_USERNAME` | 空 | 原始校园账号，不追加运营商后缀 |
+| `DOMNET_CAMPUS_PASSWORD` | 空 | 校园网认证密码 |
+| `DOMNET_AUTO_AUTH` | `true` | 离线时自动认证，关闭后仍监控状态 |
+| `DOMNET_PROBE_INTERVAL` | `30` | 检查间隔，5–3600 秒 |
+| `DOMNET_REQUEST_TIMEOUT` | `8` | 单次 HTTP 请求超时，1–60 秒 |
+| `DOMNET_LOGIN_COOLDOWN` | `60` | 两次认证至少间隔，10–3600 秒 |
+| `DOMNET_WEB_LISTEN` | `127.0.0.1:8080` | WebUI 监听地址，仅启动时读取 |
+| `DOMNET_WEB_PASSWORD` | 空 | 独立管理密码，空值时生成文件，至少 12 字符 |
+| `DOMNET_DATA_DIR` | `./data` | 数据目录，仅启动时读取 |
+
+旧版 `DOMNET_MOBILE_*`、`DOMNET_AUTH_MODE`、`DOMNET_CAPTCHA_*`、`DOMNET_BINDING_*`、`DOMNET_CAMPUS_AUTH_URL` 等配置已不再使用。认证服务器和 AC ID 在这个验证分支中固定，不需要配置。
+
+数据量很小，使用原子替换的 JSON 明文文件：
+
+```text
+data/
+  settings.json   # 仅在 WebUI 保存后创建，含认证账号及明文密码
+  events.json     # 最多 200 条事件，不记录密码、token 或认证请求 URL
+  web-password    # 未设置管理密码环境变量时生成
+  .lock           # 防止两个进程同时使用同一目录
+```
+
+数据目录权限为 `0700`，新写入的数据文件为 `0600`，并已加入 Git 忽略规则。配置写入失败不会改变正在使用的配置。文件损坏会明确报错，不会悄悄回退到另一套账号。复制程序到其他路径时，应保持 `--data-dir` 指向原数据目录才能保留 WebUI 修改。
+
+## 命令行
 
 ```sh
-./domnet --config config.json --once
+./domnet --env-file /etc/domnet/.env --data-dir /var/lib/domnet
+./domnet --listen 127.0.0.1:8080
+./domnet --once
 ```
 
-Then run it under a service manager or directly:
+`--env-file` 默认 `.env`，不存在时仅使用进程环境变量和默认值；传空字符串可禁用 dotenv 文件。`--listen` / `--data-dir` 优先于对应环境变量。
+
+`--once` 不启动 WebUI，执行一次检查，必要时依据自动认证配置登录并复核会话。退出码：`0` 为所配置账号在线，`1` 为未确认在线，`2` 为启动或配置错误。后台服务运行时请通过 WebUI 操作；同一数据目录不允许再启动第二个进程。
+
+所有认证请求禁用代理并使用 `SO_BINDTODEVICE`。Wi-Fi 可以继续提供系统默认路由。有线只有 `169.254.*` 地址时，必须先配置 DHCP 或正确的静态网络；WebUI 不负责修改系统网络配置。
+
+## 认证与监控流程
+
+1. 通过有线接口请求 `/cgi-bin/rad_user_info`，验证返回的会话账号和 IP。
+2. 未在线且允许自动认证时，读取 `/srun_portal_pc?ac_id=1&theme=pro` 获取客户端 IP。
+3. 请求 `/cgi-bin/get_challenge`，使用 HMAC-MD5、SRBX1 编码与 SHA-1 校验构造登录请求。
+4. 请求 `/cgi-bin/srun_portal`，登录被接受后最多检查三次在线会话，检查间隔一秒。
+5. 仅当返回的在线账号与配置一致时才显示认证成功；网络错误不会触发无意义的登录提交。
+
+如果更换账号时旧账号仍在线，工具会显示不一致，不会自动踢掉或注销旧会话。先从原认证页退出旧账号，再点击“立即认证”。
+
+管理 API 需要登录会话，Cookie 为 HttpOnly / SameSite=Strict。修改请求检查来源和专用请求头，登录错误进行限速。服务重启后需重新登录管理页。
+
+## systemd 部署
+
+示例见 [deploy/domnet.service](deploy/domnet.service)。将二进制安装为 `/usr/local/bin/domnet`，环境文件放在 `/etc/domnet/domnet.env`，然后安装服务：
 
 ```sh
-./domnet --config config.json
+sudo install -m 0755 domnet /usr/local/bin/domnet
+sudo install -d -m 0700 /etc/domnet
+sudo install -m 0600 .env /etc/domnet/domnet.env
+sudo install -m 0644 deploy/domnet.service /etc/systemd/system/domnet.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now domnet
+sudo journalctl -u domnet -n 30
+sudo cat /var/lib/domnet/web-password
 ```
 
-When the wired probe fails, the program first attempts the mobile SRun login.
-Only an explicit “not bound” error is allowed to enter the 8800 self-service
-flow; this avoids CAPTCHA OCR during ordinary online checks. The self-service
-session then reads `/carriers` and, when the row is explicitly unbound, submits
-the same binding sequence captured in the HAR before retrying SRun. An
-already-bound *different* account is never removed unless
-`binding_auto_rebind` is set to `true`; the default is safe (`false`). Set
-`binding_cookie_file` to a mode-600 path to persist the self-service cookie and
-avoid logging in (and solving a CAPTCHA) on every process restart.
+示例使用 systemd 动态用户、`StateDirectory=domnet` 和绑定接口所需的 `CAP_NET_RAW`。环境文件由 systemd 加载，其语法由 systemd 定义，建议使用 `.env.example` 的简单 `KEY=value` 格式。数据由服务账号持有。默认 WebUI 仍仅监听本机，使用 SSH 转发即可远程访问。
 
-When OCR cannot produce four digits, domNet treats it like “看不清，换一张”:
-it requests a fresh CAPTCHA and retries up to `captcha_ocr_retries` times (5 by
-default, configurable from 1 to 20 with `DOMNET_CAPTCHA_OCR_RETRIES`). A hash
-mismatch or a server-side CAPTCHA rejection follows the same bounded refresh
-loop; persistent failures are reported and the next keepalive cycle can try
-again after the normal login cooldown.
-
-The UESTC mobile endpoint may return the generic pair
-`error=login_error`, `error_msg=Authentication fail`. domNet does not treat
-this ambiguous message as evidence that the carrier is unbound: only explicit
-SRun not-bound markers can start the CAPTCHA-bearing 8800 flow. The old `/check`
-probe is not useful anonymously (it answers
-`{"success":false,"msg":"非法请求"}`), so it is no longer called during
-ordinary authentication failures.
-
-The portal's explicit unbound response is also recognized: `E2555` (the
-frontend translates this to “未绑定运营商帐号”) and
-`E2901: (Third party -101)User name or password is empty.` (translated to
-“请绑定运营商账号之后再进行认证操作”). These codes are distinct from a
-plain bad-password or network error, so only them can start the binding flow.
-
-The default wired status probe is
-`http://10.253.0.235/cgi-bin/rad_user_info`. domnet sends the same lightweight
-AJAX-style callback request used by the browser (with an optional DHCP source
-IP). `not_online_error` means the SRun session is offline; a valid JSON/JSONP
-record or authenticated CSV record means it is online. You can still set
-`probe_url`/`DOMNET_PROBE_URL` to a generic HTTP 204 connectivity endpoint;
-those responses retain the original status-only probe behavior.
-
-Set `log_level` or `DOMNET_LOG_LEVEL` to `error`, `warn`, `info` (default), or
-`debug`. Debug mode logs request paths, status codes, content types and a short
-redacted response preview; query values, cookies, passwords and encrypted SRun
-parameters are never logged. The `-log-level` command-line option overrides
-the configuration and environment.
-
-The CAPTCHA command is intentionally external for the untagged/local binary so
-that it remains a small static Go executable. The command is executed without a shell; use
-`{image}` for the temporary PNG path, or omit it to append the path as the
-final argument. It must print the four digits, for example:
-
-```json
-"captcha_ocr_command": "tesseract {image} stdout --psm 8 -c tessedit_char_whitelist=0123456789"
-```
-
-If all of `captcha_ocr_runtime`, `captcha_ocr_model` and `captcha_ocr_dict` are
-set, the `domnet-ocr` tagged binary (the image's default build) uses the
-in-process Go DdddOCR engine. This
-path is compiled with `CGO_ENABLED=0`, but loads the ONNX Runtime `.so` and
-model files at runtime. The ordinary static `domnet` binary reports a clear
-error if those fields are set; use `captcha_ocr_command` there instead. The
-usual files are `libonnxruntime.so`, `common.onnx` (or the smaller
-`common_old.onnx`) and the matching charset dictionary from the go-ocr model
-bundle. Set `captcha_ocr_threads` to `1` on a J4125 to avoid creating multiple
-OCR sessions; ONNX Runtime may still use its own internal worker threads. If the
-model fields are empty, either binary uses the Tesseract command
-when a `tesseract` executable is present and otherwise reports a clear
-configuration error. A wrapper around another local ddddocr/ONNX installation
-can be used through the command hook.
-
-For a service manager, prefer absolute paths for `config.json` and the three
-OCR assets (or set the service working directory explicitly).
-
-To install the amd64 model/runtime bundle used by the in-process backend:
+## 开发验证
 
 ```sh
-./scripts/download_ocr_models.sh ocr
+go test ./...
+go test -race ./...
+go vet ./...
+CGO_ENABLED=0 go build -trimpath -o domnet .
 ```
 
-The script uses the ModelScope mirror by default (set
-`DOMNET_OCR_BASE_URL=https://huggingface.co/getcharzp/go-ocr/resolve/main` to
-override it). Then set the three paths in `config.json` to
-`ocr/libonnxruntime.so`, `ocr/common.onnx` and `ocr/dict.txt` respectively.
-The script downloads from the upstream model repository and deliberately does
-not put these large files under source control. The prebuilt ONNX Runtime is a
-glibc Linux amd64 shared library; on a musl-based router, use a native runtime
-build or the external OCR command backend instead.
-
-### Go OCR library evaluation
-
-| Library | What it uses | Deployment implications | Decision |
-| --- | --- | --- | --- |
-| [`otiai10/gosseract`](https://github.com/otiai10/gosseract) | Tesseract C++ | CGO, `libtesseract`, Leptonica and `eng.traineddata`; not a static single binary | Most mature, but optional only |
-| [`deluan/lookup`](https://github.com/deluan/lookup) | Pure-Go normalized cross-correlation templates | No model/runtime, but requires matching digit PNG templates and is sensitive to this CAPTCHA's rotations/lines | Useful reference, not a drop-in OCR engine |
-| [`getcharzp/go-ocr`](https://github.com/getcharzp/go-ocr) | ONNX Runtime via `purego`, DdddOCR/Paddle models | Requires a shared ONNX Runtime and external models (DdddOCR common model is about 52 MB) | Supported as an opt-in in-process backend |
-| [`yangbin1322/go-ddddocr`](https://github.com/yangbin1322/go-ddddocr) | Go port of DdddOCR + ONNX Runtime | Same model/runtime footprint; project is young and not CGO-free in practice | Not selected as a core dependency |
-
-The only long-established Go package in this area is therefore the Tesseract
-wrapper. The selected DdddOCR backend is pure Go at compile time (no CGO), but
-`purego` uses `libdl` to load ONNX Runtime, so the OCR-enabled executable is
-not a completely self-contained static ELF. The command backend remains
-available for deployments that require the smallest possible binary.
-
-On Linux, `SO_BINDTODEVICE` may require the process to have permission to bind
-to the interface. The Docker example grants `CAP_NET_RAW`; for a native
-service, run it as root or grant the equivalent capability (for systemd, use
-`AmbientCapabilities=CAP_NET_RAW` and `CapabilityBoundingSet=CAP_NET_RAW`).
+测试使用本地模拟认证接口，不使用真实账号。覆盖加密向量、会话解析、校园网请求、账号不一致、延迟上线、重试冷却、配置覆盖/重启/恢复、写入失败、过期结果隔离、日志脱敏、WebUI 登录及来源检查。

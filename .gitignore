@@ -3,4 +3,5 @@
 /.env
 /dist/
 /ocr/
+/data/
 __pycache__/

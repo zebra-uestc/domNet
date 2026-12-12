@@ -1,0 +1,26 @@
+[Unit]
+Description=domNet campus authentication and WebUI
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=domnet
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/domnet
+EnvironmentFile=/etc/domnet/domnet.env
+ExecStart=/usr/local/bin/domnet --env-file= --data-dir=/var/lib/domnet
+Restart=on-failure
+RestartSec=10
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
